@@ -1,0 +1,14 @@
+# 运行期状态：绝对不能进仓库
+accounts.json
+blocked-models.json
+ok-models.json
+engine.log
+chrome-profile/
+profiles/
+
+# 备份/临时
+*.bak
+*.bak-*
+*.log
+.DS_Store
+node_modules/

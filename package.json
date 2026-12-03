@@ -1,0 +1,28 @@
+{
+  "name": "magpie-aiplus",
+  "version": "0.1.0",
+  "description": "AI+ Pro (app.aiplus.pro) provider for magpie, served through a local engine",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "engine",
+    "README.md"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "name": "aiplus",
+    "maxConcurrency": 1,
+    "summary": {
+      "zh": "把 AI+ Pro 的模型接进 magpie，共用它的每日免费额度",
+      "en": "Bring AI+ Pro models into magpie and share its daily free quota"
+    },
+    "options": {
+      "engine": "",
+      "profile": ""
+    }
+  }
+}
