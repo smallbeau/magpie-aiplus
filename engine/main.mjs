@@ -647,6 +647,10 @@ async function focusWindow(port) {
 }
 
 async function startLogin() {
+  // 同时只保留一个登录窗口：之前的还在等就关掉，免得用户面对好几个窗口分不清
+  for (const old of logins.values()) {
+    if (old.status === "pending") failLogin(old, "被新的登录取代")
+  }
   const id = randomBytes(6).toString("hex")
   const profile = path.join(PROFILES_DIR, `login-${id}`)
   const cdpPort = await freePort()

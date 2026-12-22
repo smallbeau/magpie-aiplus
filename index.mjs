@@ -112,7 +112,9 @@ async function control(pathname, method = "GET", account = "", body = null) {
       ...(body ? { body: JSON.stringify(body) } : {}),
       signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS),
     })
-  } catch {
+  } catch (e) {
+    // 只在失败时说一声：成功不打日志，免得每 2 秒的轮询把 app.log 刷满
+    console.log(`[aiplus] 引擎请求失败 ${method} ${pathname}: ${String(e?.message || e)}`)
     checkedAt = 0
     return null
   }
