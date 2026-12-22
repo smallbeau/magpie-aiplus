@@ -607,11 +607,40 @@ async function allCookies(port) {
 
 const logins = new Map()
 
+// 把登录窗口提到最前面：不然它可能被用户自己的浏览器盖住，
+// 用户会以为要“在浏览器里登录”，结果在自己浏览器里登了。
+async function focusWindow(port) {
+  try {
+    const list = await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(3000) })).json()
+    const page = (list || []).find((t) => t.type === "page")
+    if (!page?.webSocketDebuggerUrl) return
+    const ws = new WebSocket(page.webSocketDebuggerUrl)
+    await new Promise((r, j) => { ws.onopen = r; ws.onerror = j })
+    let id = 0
+    const waiting = new Map()
+    ws.onmessage = (m) => {
+      const d = JSON.parse(m.data)
+      if (d.id && waiting.has(d.id)) { waiting.get(d.id)(d); waiting.delete(d.id) }
+    }
+    const send = (method, params = {}) =>
+      new Promise((resolve) => { const i = ++id; waiting.set(i, resolve); ws.send(JSON.stringify({ id: i, method, params })) })
+    try { await send("Page.bringToFront") } catch {}
+    try {
+      const win = await send("Browser.getWindowForTarget", { targetId: page.id })
+      const windowId = win.result?.windowId
+      if (windowId) {
+        await send("Browser.setWindowBounds", { windowId, bounds: { windowState: "normal", left: 120, top: 80, width: 1180, height: 860 } })
+      }
+    } catch {}
+    try { ws.close() } catch {}
+  } catch {}
+}
+
 async function startLogin() {
   const id = randomBytes(6).toString("hex")
   const profile = path.join(PROFILES_DIR, `login-${id}`)
   const cdpPort = await freePort()
-  const run = { id, status: "pending", step: "等你在窗口里登录 AI+ Pro", profile, cdpPort, startedAt: Date.now() }
+  const run = { id, status: "pending", step: "等你在新弹出的窗口里登录 AI+ Pro", profile, cdpPort, startedAt: Date.now() }
   logins.set(id, run)
   log(`开始登录 ${id} · 新 profile ${path.basename(profile)} · 端口 ${cdpPort}`)
   try {
@@ -621,6 +650,7 @@ async function startLogin() {
     run.error = String(e.message || e)
     return id
   }
+  focusWindow(cdpPort).catch(() => {})
   run.timer = setInterval(() => { pollLogin(run).catch(() => {}) }, 2500)
   return id
 }
@@ -644,6 +674,8 @@ async function pollLogin(run) {
     run.email = out.email
   } catch (e) {
     run.lastError = String(e.message || e)
+    // 把原因也写进 step，不然用户只能干等
+    run.step = `检测到登录，但保存失败：${run.lastError}`
   } finally {
     run.busy = false
   }
@@ -781,6 +813,7 @@ const server = http.createServer(async (req, res) => {
         accountId: run.accountId || "",
         email: run.email || "",
         error: run.error || "",
+        lastError: run.lastError || "",
       })
     }
 

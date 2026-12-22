@@ -174,10 +174,13 @@ export const AiplusPlugin = async (_input, options) => {
     }
     const body = await res.json().catch(() => ({}))
     return {
-      url: body.url || "https://app.aiplus.pro/",
+      // 不给链接：点开链接只会在用户自己的浏览器里打开，插件看不到那个登录态。
+      // 登录窗口已经由引擎弹出来了。
+      url: "",
       instructions:
-        "这次会打开一个全新的浏览器窗口（不会用你之前登录的账号）。在里面登录 AI+ Pro，" +
-        "登录成功后窗口可以关掉，账号会自动保存。之后引擎只用 cookie 换 token，不再开浏览器。",
+        "请在弹出的**新窗口**里登录（不是平时用的浏览器——插件读不到它的 cookie）。" +
+        "登录成功后窗口会自动关闭，账号会自动保存；之后引擎只用 cookie 换 token，不再开浏览器。" +
+        "如果这个新窗口里 Google 登录被拦，请改用「粘贴 Cookie 登录」。",
       method: "auto",
       async callback() {
         const end = Date.now() + LOGIN_LIMIT_MS
