@@ -187,6 +187,10 @@ export const AiplusPlugin = async (_input, options) => {
         while (Date.now() < end) {
           await sleep(2000)
           const st = await control(`/v1/login/${body.id}`)
+          // 引擎重启过 / 这次登录已经不在内存里：别再傻等 15 分钟
+          if (st && st.status === 404) {
+            return { type: "failed", error: "AI+ Pro 登录：这次登录已失效（引擎重启过），请重新点击登录" }
+          }
           if (!st?.ok) continue
           const state = await st.json().catch(() => null)
           if (!state) continue
