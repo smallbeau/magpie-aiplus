@@ -570,7 +570,9 @@ async function launch(profile, port, { url = `${SITE}/` } = {}) {
     url,
   ]
   log(`启动登录浏览器 · 端口 ${port}`)
-  const child = spawn(exe, args, { detached: true, stdio: "ignore", windowsHide: true })
+    // 这里不能用 windowsHide：它会把 Chrome 的首个窗口设成 SW_HIDE，
+  // 窗口存在、CDP 能连，但用户根本看不到它。登录窗口必须让它正常显示。
+  const child = spawn(exe, args, { detached: true, stdio: "ignore", windowsHide: false })
   child.on("error", () => {})
   child.unref()
   for (let i = 0; i < 60; i++) {
