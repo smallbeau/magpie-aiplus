@@ -8,22 +8,14 @@
 
 AI+ Pro 没有对外的 OpenAI 兼容 API。它的内部接口用 Clerk 登录态认证，而 Clerk 的 `__session` 只有 **60 秒**寿命——复制出来的 token 过了一会儿就是废的，异步对话根本走不完一轮。
 
-所以这个插件配了一个本地小引擎（`engine/main.mjs`）：
+所以这个插件配了一个本地小引擎（`engine/main.mjs`），**全程纯 HTTP，不常驻浏览器**：
 
-- 常驻一个 Chrome（独立 profile，登录一次就够了），**无头运行**（`--headless=new`），任务栏和屏幕上都不会出现窗口；
-- 在已登录的页面里直接 `fetch` AI+ Pro 的内部接口，由浏览器自己刷新 token，永远不会过期；
+- 账号里存的是 Clerk 的 `__client` cookie（长期有效）；
+- 每次要用 token 时，引擎直接向 Clerk 的 FAPI（`clerk.app.aiplus.pro`）换一个新的 `__session` JWT（60 秒），再拿它调 AI+ Pro 的内部接口；
+- 所以你**在浏览器里退出登录、关掉浏览器、清 cookie，都不影响 magpie 里的使用**；
 - 对外暴露 OpenAI 兼容的 `/v1/models`、`/v1/chat/completions`，magpie 只把它当一个普通供应商。
 
-浏览器什么时候开、什么时候关：
-
-| 时机 | 行为 |
-| --- | --- |
-| 登录 | 开**可见**窗口（你要亲眼输密码），登录成功或窗口被关掉后自动清理临时 profile |
-| 第一次有请求 | 拉起**无头**浏览器，之后一直复用（问 10 次还是同 1 个进程） |
-| 浏览器崩了 / 被关掉 | 下一次请求自动重新拉起 |
-| 闲置 30 分钟 | 自动关掉省内存，下次请求再拉起 |
-
-一个账号一个进程，两个账号就是两个无头进程，但都不可见。如果哪天无头在某些机器上起不来，会自动退回「屏幕外窗口」模式（`--window-position=-32000,-32000`），功能一样，只是任务栏会看到窗口。
+不再有常驻的 Chrome，任务栏/进程里都看不到浏览器。只有「浏览器登录」那个登录方式会临时弹一个可见窗口（用来抓 cookie，登完就关）。
 
 **不写网站聊天历史**：每次对话都新建一个 `incognito` 会话（`/api/chat-session/create` 带 `incognito: 1`），内容不会出现在 AI+ Pro 网站的聊天记录里。
 
@@ -36,7 +28,22 @@ magpie plugin add ./magpie-aiplus
 magpie plugin login aiplus
 ```
 
-登录时会弹出一个 Chrome 窗口（这是唯一会出现的窗口），在里面登录 AI+ Pro 即可。登录一次之后，插件会把浏览器改成无头后台运行，以后既不用再登录，也看不到窗口。
+`magpie plugin login aiplus` 会让你选登录方式：
+
+### 方式一：粘贴 Cookie（推荐）
+
+1. 在自己常用的浏览器里打开 <https://app.aiplus.pro/> 并登录；
+2. 按 F12 → **Application**（应用）→ **Cookies** → 选 `https://clerk.app.aiplus.pro`；
+3. 找到 **`__client`**，双击它的值复制（很长的一串）；
+4. 在 magpie 的提示里粘贴进去（也可以直接粘贴整段 Cookie 头）。
+
+引擎会拿这个 cookie 向 Clerk 验证、换出会话 token，确认能调 `/api/model` 后保存账号。
+
+### 方式二：浏览器登录
+
+引擎会开一个全新的可见 Chrome 窗口，你在里面登录 AI+ Pro；登录后引擎从窗口里抓 `__client` cookie 保存，然后关掉浏览器。以后不再需要浏览器。
+
+> 注：用 Google 账号登录时，Chrome 带调试端口可能被 Google 拦（“此浏览器或应用可能不安全”），这种情况用方式一。
 
 登录成功后可以直接验证：
 
@@ -122,21 +129,20 @@ curl -s http://127.0.0.1:18630/v1/chat/completions -H 'content-type: application
 
 ## 多个账号
 
-每个账号用自己独立的 Chrome profile 和调试端口，互相看不到对方的 cookie：
+每个账号在 `accounts.json` 里存自己的一份 `__client` cookie，互不影响：
 
-- 在 magpie 里点“添加新账号”时，引擎会开一个**全新的空 profile**，弹出的是登录页，
-  不会跳进你之前已经登录好的那个账号。登录成功后引擎记下邮箱，账号 id 就是邮箱。
-- 请求通过 `x-aiplus-account` 头路由到对应账号的浏览器；不带这个头就用第一个账号。
+- 在 magpie 里点“添加新账号”，选「粘贴 Cookie 登录」，粘另一个号的 `__client` 即可，账号 id 就是邮箱；
+- 请求通过 `x-aiplus-account` 头路由到对应账号；不带这个头就用第一个账号；
 - 同一个账号的请求串行（AI+ Pro 一次只能跑一轮），**不同账号可以同时跑**，
-  插件声明 `maxConcurrency: 2`，所以两个号能并行、同一个号不会自己打架。
-- 登录窗口被关掉、或 15 分钟没登录成功，引擎会自动关浏览器、删掉临时 profile。
+  插件声明 `maxConcurrency: 2`，所以两个号能并行、同一个号不会自己打架；
+- Clerk 会轮换 `__client`（rotating token），引擎每次调 FAPI 都会把新的 cookie 存回去。
 
 ```bash
 curl -s http://127.0.0.1:18630/v1/accounts                    # 列账号
-curl -s -X DELETE 'http://127.0.0.1:18630/v1/accounts/<邮箱>'   # 删账号（顺带关掉它的浏览器）
+curl -s -X DELETE 'http://127.0.0.1:18630/v1/accounts/<邮箱>'   # 删账号
 ```
 
-旧的单 profile 版本登录过的账号，引擎第一次启动会直接认成第一个账号，不用重新登录。
+旧的「Chrome profile」账号（v0.2 及以前）里没有 cookie，升级后需要重新登录一次（`magpie plugin login aiplus`）。
 
 ## 限制
 
@@ -151,12 +157,11 @@ curl -s -X DELETE 'http://127.0.0.1:18630/v1/accounts/<邮箱>'   # 删账号（
 ```
 magpie-aiplus/
 ├── package.json
-├── index.mjs              magpie 插件：注册 provider、登录、额度、模型列表
+├── index.mjs              magpie 插件：注册 provider、登录（粘贴 Cookie / 浏览器）、额度、模型列表
 ├── engine/
-│   └── main.mjs           本地引擎：Chrome + CDP + AI+ Pro 协议 + OpenAI 兼容层
-├── accounts.json          账号表（邮箱 → profile + 调试端口）
-├── profiles/              每个账号一个 Chrome profile
-├── chrome-profile/        旧版单账号的 profile（已迁成第一个账号）
+│   ├── main.mjs           本地引擎：Clerk token 刷新 + AI+ Pro 协议 + OpenAI 兼容层（纯 HTTP）
+│   └── seed-ok-models.json  内置的已验证模型清单（首次运行兜底）
+├── accounts.json          账号表（邮箱 → __client cookie + __client_uat）
 ├── blocked-models.json    当前层级不让用的模型（30 天后自动重试）
 ├── ok-models.json         实测能用的模型（排前面当默认）
 └── README.md
@@ -179,11 +184,16 @@ curl -s http://127.0.0.1:18630/v1/status
 # 看剩余额度
 curl -s http://127.0.0.1:18630/v1/quota
 
-# 加一个新账号（会弹一个干净的新窗口）
+# 直接用 cookie 登录（不需要浏览器）
+curl -s -X POST http://127.0.0.1:18630/v1/login/cookie \
+  -H 'content-type: application/json' \
+  -d '{"cookie":"__client=...; __client_uat=..."}'
+
+# 或者让引擎开一个可见窗口，你在里面登录
 curl -s -X POST http://127.0.0.1:18630/v1/login
 curl -s http://127.0.0.1:18630/v1/login/<上一步返回的 id>   # 查这次登录的进度
 ```
 
-引擎默认监听 `127.0.0.1:18630`。第一个账号沿用旧版端口 `19301`，之后每个新账号从 `19302` 往上找一个空闲端口。profile 在 `~/.magpie/magpie-aiplus/`。端口被占用时用环境变量 `AIPLUS_ENGINE_PORT` / `AIPLUS_CDP_PORT` 改。
+引擎默认监听 `127.0.0.1:18630`。端口被占用时用环境变量 `AIPLUS_ENGINE_PORT` 改。
 
-Chrome 没装在默认位置的话，用 `AIPLUS_CHROME` 指定可执行文件路径（Edge 也可以）。
+Chrome 没装在默认位置的话，用 `AIPLUS_CHROME` 指定可执行文件路径（Edge 也可以）；只在「浏览器登录」那条路径才会用到 Chrome。

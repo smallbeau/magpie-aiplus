@@ -6,13 +6,13 @@
 //
 // AI+ Pro 没有对外的 OpenAI 兼容 API：它的内部接口用 Clerk 登录态认证，
 // 而 Clerk 的 __session 只有 60 秒寿命。所以这里配一个本地引擎：
-// 引擎常驻 Chrome（每个账号一个独立 profile），在已登录页面里直接 fetch
-// 它的内部接口，由浏览器自己完成 token 刷新。引擎对外暴露 OpenAI 兼容的
-// /v1/*，magpie 只把它当成一个普通供应商。
+// 引擎存的是 __client cookie，直接向 Clerk 换 60 秒的 __session JWT，
+// 再拿 JWT 调 AI+ Pro 的内部接口——全程纯 HTTP，不常驻浏览器，
+// 浏览器里退出登录、关掉浏览器都不影响这里。
+// 引擎对外暴露 OpenAI 兼容的 /v1/*，magpie 只把它当成一个普通供应商。
 //
-// 多账号：每个账号 = 一个 Chrome profile + 一个调试端口。magpie 每次
-// “添加新账号”都会让引擎开一个全新的 profile 登录，所以不会跳回已经
-// 登录好的账号；请求通过 x-aiplus-account 头路由到对应账号的浏览器。
+// 登录方式：粘贴 __client cookie（推荐）或浏览器登录（窗口只用来抓 cookie）。
+// 多账号：每个账号在 accounts.json 里一份 cookie，请求通过 x-aiplus-account 头路由。
 //
 // 每次对话都用 incognito 会话（/api/chat-session/create 带 incognito:1），
 // 所以内容不会出现在 AI+ Pro 网站的聊天历史里。
@@ -94,9 +94,9 @@ function ensureEngine({ force = false } = {}) {
   return starting
 }
 
-// 账号标识：magpie 把 refresh/access 当作账号的 handle 传回来。
+// 账号标识：magpie 把 refresh/access（oauth）或 key（api）当作账号的 handle 传回来。
 function accountOf(auth) {
-  const value = auth?.type === "oauth" ? auth.refresh || auth.access : ""
+  const value = auth?.type === "api" ? auth.key : auth?.refresh || auth?.access
   return typeof value === "string" ? value.trim() : ""
 }
 
@@ -143,6 +143,26 @@ function seedModels() {
 export const AiplusPlugin = async (_input, options) => {
   const opt = options && typeof options === "object" ? options : {}
 
+  async function cookieLogin(inputs) {
+    const cookie = String(inputs?.cookie ?? "").trim()
+    if (!cookie) return { type: "failed", error: "AI+ Pro 登录：cookie 不能为空" }
+    const res = await control("/v1/login/cookie", "POST", "", { cookie })
+    if (!res) return { type: "failed", error: `aiplus 引擎没有启动，日志在 ${ENGINE_LOGS}` }
+    const body = await res.json().catch(() => null)
+    if (!res.ok || !body?.ok) {
+      return { type: "failed", error: `AI+ Pro 登录：${body?.error?.message || `HTTP ${res.status}`}` }
+    }
+    const accountId = String(body.accountId || body.email || "").trim()
+    if (!accountId) return { type: "failed", error: "AI+ Pro 登录：引擎没有返回账号" }
+    return {
+      type: "success",
+      key: accountId,
+      accountId,
+      ...(body.email ? { email: body.email } : {}),
+      metadata: { source: "cookie", email: body.email || accountId },
+    }
+  }
+
   async function browserLogin() {
     const res = await control("/v1/login", "POST")
     if (!res?.ok) {
@@ -157,7 +177,7 @@ export const AiplusPlugin = async (_input, options) => {
       url: body.url || "https://app.aiplus.pro/",
       instructions:
         "这次会打开一个全新的浏览器窗口（不会用你之前登录的账号）。在里面登录 AI+ Pro，" +
-        "登录成功后窗口可以关掉，账号会自动保存，下次请求会重新开一个隐藏的浏览器用它。",
+        "登录成功后窗口可以关掉，账号会自动保存。之后引擎只用 cookie 换 token，不再开浏览器。",
       method: "auto",
       async callback() {
         const end = Date.now() + LOGIN_LIMIT_MS
@@ -209,10 +229,26 @@ export const AiplusPlugin = async (_input, options) => {
       // 同一账号的请求由引擎内部排队。
       maxConcurrency: 2,
       refreshLead: REFRESH_LEAD_MS,
-      methods: [{ type: "oauth", label: "AI+ Pro（浏览器登录）", authorize: browserLogin }],
+      methods: [
+        {
+          type: "api",
+          label: "AI+ Pro（粘贴 Cookie 登录）",
+          prompts: [
+            {
+              type: "password",
+              key: "cookie",
+              message:
+                "AI+ Pro 的 __client cookie：浏览器登录 app.aiplus.pro 后，F12 → Application → Cookies → https://clerk.app.aiplus.pro → 复制 __client 的值（也可以直接粘贴整段 Cookie）",
+              validate: (v) => (String(v ?? "").trim() ? undefined : "必填"),
+            },
+          ],
+          authorize: cookieLogin,
+        },
+        { type: "oauth", label: "AI+ Pro（浏览器登录）", authorize: browserLogin },
+      ],
 
       async refresh(auth) {
-        // 登录态由该账号常驻 Chrome 的 profile 维护，浏览器自己刷新 Clerk token。
+        // 登录态由引擎自己用 __client cookie 换 Clerk token 维护，不依赖浏览器。
         const account = accountOf(auth)
         if (!account) throw Object.assign(new Error("aiplus account has no handle"), { signIn: "expired" })
         const st = await control("/v1/status", "GET", account)

@@ -1,5 +1,6 @@
-// AI+ Pro 本地引擎（多账号）：每个账号一个独立的 Chrome profile，
-// 在已登录的页面里调用 AI+ Pro 的内部接口，对外提供 OpenAI 兼容的 /v1/*。
+// AI+ Pro 本地引擎（cookie 版）：账号里存的是 __client cookie，
+// 直接向 Clerk 换 60 秒的 __session JWT，再用 JWT 调 AI+ Pro 的内部接口。
+// 全程纯 HTTP，不常驻浏览器，所以浏览器里退出登录、关掉浏览器都不影响这里。
 import http from "node:http"
 import fs from "node:fs"
 import path from "node:path"
@@ -9,22 +10,24 @@ import { spawn } from "node:child_process"
 import { randomUUID, randomBytes } from "node:crypto"
 import { fileURLToPath } from "node:url"
 
-const VERSION = "0.2.0"
+const VERSION = "0.3.0"
 const PORT = Number(process.env.AIPLUS_ENGINE_PORT || 18630)
 const HOME = process.env.AIPLUS_HOME || path.join(os.homedir(), ".magpie", "magpie-aiplus")
 const PROFILES_DIR = path.join(HOME, "profiles")
 const ACCOUNTS_FILE = path.join(HOME, "accounts.json")
-const LEGACY_PROFILE = path.join(HOME, "chrome-profile")
-const SITE = "https://app.aiplus.pro"
+const SITE = process.env.AIPLUS_SITE || "https://app.aiplus.pro"
+const FAPI = process.env.AIPLUS_FAPI || "https://clerk.app.aiplus.pro"
+const CLERK_JS_VERSION = "5.128.3"
 const LOG = path.join(HOME, "engine.log")
 const CHAT_TIMEOUT = 600_000
 const BLOCKED_FILE = path.join(HOME, "blocked-models.json")
 const OK_FILE = path.join(HOME, "ok-models.json")
-// 插件自带的已验证模型清单：新机器首次跑时用它兜底，
-// 不然 ok-models.json 还没生成，模型列表会是空的。
 const SEED_OK_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), "seed-ok-models.json")
+const BLOCKED_TTL_DAYS = 30
 const BASE_CDP_PORT = Number(process.env.AIPLUS_CDP_PORT || 19301)
 const LOGIN_LIMIT_MS = 15 * 60_000
+const UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 
 fs.mkdirSync(HOME, { recursive: true })
 fs.mkdirSync(PROFILES_DIR, { recursive: true })
@@ -38,10 +41,12 @@ function log(...args) {
   console.log(line)
   try { fs.appendFileSync(LOG, line + "\n") } catch {}
 }
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 const safeJson = (t) => { try { return JSON.parse(t) } catch { return null } }
 
 // ---------------- 账号存储 ----------------
+// accounts.json: { [email]: { id, email, client, uat, createdAt, updatedAt } }
 function readAccounts() {
   try {
     const d = JSON.parse(fs.readFileSync(ACCOUNTS_FILE, "utf8"))
@@ -51,34 +56,38 @@ function readAccounts() {
   }
 }
 function saveAccounts(a) {
-  try { fs.writeFileSync(ACCOUNTS_FILE, JSON.stringify(a, null, 2)) } catch {}
+  try {
+    fs.writeFileSync(ACCOUNTS_FILE, JSON.stringify(a, null, 2))
+  } catch (e) {
+    log("写 accounts.json 失败:", String(e?.message || e))
+  }
+}
+function persistAccount(entry) {
+  const accounts = readAccounts()
+  if (!accounts[entry.id]) return
+  accounts[entry.id] = { ...accounts[entry.id], ...entry }
+  saveAccounts(accounts)
 }
 
 // ---------------- 模型黑/白名单 ----------------
-const BLOCKED_TTL_DAYS = 30
-
 function readBlocked() {
-  let all = {}
-  try {
-    const d = JSON.parse(fs.readFileSync(BLOCKED_FILE, "utf8"))
-    if (d && typeof d === "object") all = d
-  } catch {
-    return {}
+  let raw = {}
+  try { raw = JSON.parse(fs.readFileSync(BLOCKED_FILE, "utf8")) || {} } catch { raw = {} }
+  const out = {}
+  const cutoff = Date.now() - BLOCKED_TTL_DAYS * 86_400_000
+  for (const [k, v] of Object.entries(raw)) {
+    const at = Date.parse(v?.at || "")
+    if (!Number.isFinite(at) || at >= cutoff) out[k] = v
   }
-  const ttl = BLOCKED_TTL_DAYS * 86_400_000
-  const now = Date.now()
-  let changed = false
-  for (const [model, info] of Object.entries(all)) {
-    const at = Date.parse(info?.at ?? "")
-    if (!Number.isFinite(at) || now - at > ttl) { delete all[model]; changed = true }
+  if (Object.keys(out).length !== Object.keys(raw).length) {
+    try { fs.writeFileSync(BLOCKED_FILE, JSON.stringify(out, null, 2)) } catch {}
   }
-  if (changed) { try { fs.writeFileSync(BLOCKED_FILE, JSON.stringify(all, null, 2)) } catch {} }
-  return all
+  return out
 }
 function markBlocked(model, reason) {
-  const all = readBlocked()
-  all[model] = { reason: String(reason).slice(0, 200), at: new Date().toISOString() }
-  try { fs.writeFileSync(BLOCKED_FILE, JSON.stringify(all, null, 2)) } catch {}
+  const blocked = readBlocked()
+  blocked[model] = { reason: String(reason).slice(0, 300), at: new Date().toISOString() }
+  try { fs.writeFileSync(BLOCKED_FILE, JSON.stringify(blocked, null, 2)) } catch {}
 }
 function readOk() {
   try {
@@ -95,314 +104,159 @@ function readOk() {
   }
 }
 function markOk(model) {
-  const all = readOk()
-  if (all[model]) return
-  all[model] = new Date().toISOString()
-  try { fs.writeFileSync(OK_FILE, JSON.stringify(all, null, 2)) } catch {}
+  if (!model) return
+  const ok = readOk()
+  if (ok[model]) return
+  ok[model] = new Date().toISOString()
+  try { fs.writeFileSync(OK_FILE, JSON.stringify(ok, null, 2)) } catch {}
 }
 
-// ---------------- 浏览器 ----------------
-const CHROME_PATHS = [
-  process.env.AIPLUS_CHROME,
-  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-  "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-  path.join(process.env.LOCALAPPDATA || "", "Google\\Chrome\\Application\\chrome.exe"),
-  "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-  "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-].filter(Boolean)
-
-function chromePath() {
-  for (const p of CHROME_PATHS) { try { if (fs.existsSync(p)) return p } catch {} }
-  return ""
+// ---------------- Clerk 会话 ----------------
+function authError(message) {
+  const e = new Error(message)
+  e.status = 401
+  return e
 }
 
-async function cdpAlive(port) {
+function jwtPayload(jwt) {
   try {
-    const r = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1200) })
-    return r.ok
-  } catch { return false }
+    const part = String(jwt).split(".")[1] || ""
+    const json = Buffer.from(part.replace(/-/g, "+").replace(/_/g, "/"), "base64").toString("utf8")
+    return JSON.parse(json)
+  } catch { return null }
 }
 
-function portFree(port) {
-  return new Promise((resolve) => {
-    const s = net.createServer()
-    s.once("error", () => resolve(false))
-    s.once("listening", () => s.close(() => resolve(true)))
-    s.listen(port, "127.0.0.1")
+// 调 Clerk FAPI。__client cookie 会轮换（rotating token），有新的就存回去。
+async function clerkCall(entry, method, pathname) {
+  const url = `${FAPI}${pathname}${pathname.includes("?") ? "&" : "?"}_clerk_js_version=${CLERK_JS_VERSION}`
+  const res = await fetch(url, {
+    method,
+    headers: {
+      "user-agent": UA,
+      accept: "application/json",
+      cookie: `__client=${entry.client}`,
+    },
+    signal: AbortSignal.timeout(30_000),
   })
-}
 
-async function freePort(start = BASE_CDP_PORT) {
-  const used = new Set(Object.values(readAccounts()).map((a) => a.cdpPort))
-  for (let p = start; p < start + 60; p++) {
-    if (used.has(p)) continue
-    if (await cdpAlive(p)) continue
-    if (await portFree(p)) return p
-  }
-  throw new Error("没有可用的调试端口")
-}
-
-// 账号浏览器默认无头运行：任务栏不会多出窗口。
-// 只有登录那一次开可见窗口（你得亲眼看到并输入密码）。
-// 万一无头在某些机器上跑不起来，自动退回“屏幕外窗口”。
-const HEADLESS_ARG = "--headless=new"
-
-async function normalUa(port) {
+  let rotated = ""
   try {
-    const r = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(2000) })
-    const j = await r.json()
-    return String(j["User-Agent"] || "").replace(/HeadlessChrome/g, "Chrome")
-  } catch { return "" }
-}
-
-async function launch(profile, port, { visible = false, url = `${SITE}/` } = {}) {
-  const exe = chromePath()
-  if (!exe) throw new Error("找不到 Chrome 或 Edge，请设置 AIPLUS_CHROME")
-  fs.mkdirSync(profile, { recursive: true })
-  // 上次被强杀的 Chrome 会留下单实例锁，不清掉新进程会直接退出
-  for (const name of ["SingletonLock", "SingletonCookie", "SingletonSocket"]) {
-    try { fs.rmSync(path.join(profile, name), { force: true }) } catch {}
-  }
-  const base = [
-    `--remote-debugging-port=${port}`,
-    `--user-data-dir=${profile}`,
-    "--no-first-run",
-    "--no-default-browser-check",
-    "--disable-features=Translate,MediaRouter",
-    "--window-size=1280,900",
-  ]
-  // 可见（登录）→ 正常窗口；否则先试无头，失败再退回屏幕外
-  const modes = visible ? ["window"] : ["headless", "offscreen"]
-  for (const mode of modes) {
-    const args = [...base]
-    if (mode === "headless") args.push(HEADLESS_ARG)
-    if (mode === "offscreen") args.push("--window-position=-32000,-32000")
-    args.push(url)
-    log(`启动浏览器 ${path.basename(profile)} · 端口 ${port} · ${mode === "window" ? "可见" : mode === "headless" ? "无头" : "屏幕外"}`)
-    const child = spawn(exe, args, { detached: true, stdio: "ignore", windowsHide: true })
-    child.on("error", () => {})
-    child.unref()
-    for (let i = 0; i < 60; i++) {
-      await sleep(500)
-      if (await cdpAlive(port)) return child
+    for (const sc of res.headers.getSetCookie?.() || []) {
+      const m = /(?:^|[;,\s])__client=([^;]+)/.exec(sc)
+      if (m && m[1]) rotated = m[1]
     }
-    log(`浏览器没起来（${mode}），换一种方式重试`)
-    try { child.kill() } catch {}
-    for (const name of ["SingletonLock", "SingletonCookie", "SingletonSocket"]) {
-      try { fs.rmSync(path.join(profile, name), { force: true }) } catch {}
-    }
-    await sleep(1000)
-  }
-  throw new Error("浏览器启动超时")
-}
-
-async function closeChrome(port) {
-  try {
-    const r = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1500) })
-    const v = await r.json()
-    const cdp = await CDP.open(v.webSocketDebuggerUrl)
-    await cdp.send("Browser.close").catch(() => {})
-    cdp.close()
   } catch {}
+  if (rotated && rotated !== entry.client) {
+    entry.client = rotated
+    if (!entry.draft) persistAccount(entry)
+  }
+
+  const text = await res.text()
+  const data = safeJson(text)
+  if (!res.ok) {
+    const msg = data?.errors?.[0]?.message || `HTTP ${res.status}`
+    if (res.status === 401) throw authError(`Clerk ${pathname}: ${msg}`)
+    throw new Error(`Clerk ${pathname} 失败: ${msg}`)
+  }
+  return data?.response ?? data
 }
 
-// Chrome 会在 profile 目录里写 DevToolsActivePort（第一行是端口）。
-// 用它认出“这个 profile 已经有浏览器在跑”，直接接管而不是再开一个。
-function devToolsPort(profile) {
+const jwtCache = new Map() // accountId → { jwt, exp }
+
+async function ensureJwt(entry, force = false) {
+  const cached = jwtCache.get(entry.id)
+  if (!force && cached && cached.exp * 1000 - Date.now() > 20_000) return cached.jwt
+  if (!entry.client) throw authError("这个账号没有 cookie，请重新登录")
+  const client = await clerkCall(entry, "GET", "/v1/client")
+  const sessions = Array.isArray(client?.sessions) ? client.sessions : []
+  const active = sessions.find((s) => s.status === "active") || sessions[0]
+  if (!active?.id) throw authError("Clerk 里没有可用的登录会话（cookie 已失效）")
+  const tok = await clerkCall(entry, "POST", `/v1/client/sessions/${active.id}/tokens`)
+  const jwt = tok?.jwt
+  if (!jwt) throw new Error("Clerk 没有返回会话 token")
+  const exp = Number(jwtPayload(jwt)?.exp) || Math.floor(Date.now() / 1000) + 50
+  jwtCache.set(entry.id, { jwt, exp })
+  return jwt
+}
+
+async function clerkMe(jwt) {
+  const res = await fetch(`${FAPI}/v1/me?_clerk_js_version=${CLERK_JS_VERSION}`, {
+    headers: { authorization: `Bearer ${jwt}`, "user-agent": UA, accept: "application/json" },
+    signal: AbortSignal.timeout(30_000),
+  })
+  if (!res.ok) throw new Error(`Clerk /v1/me HTTP ${res.status}`)
+  const data = await res.json().catch(() => null)
+  return data?.response ?? data
+}
+
+function emailOf(me) {
+  if (!me) return ""
+  const list = Array.isArray(me.email_addresses) ? me.email_addresses : []
+  const primary = list.find((e) => e.id && e.id === me.primary_email_address_id)
+  return String(primary?.email_address || list[0]?.email_address || "").trim()
+}
+
+// ---------------- AI+ Pro 协议（纯 HTTP） ----------------
+async function apiFetch(entry, pathname, opts = {}) {
+  const { method = "POST", body, timeout = 60_000 } = opts
+  const attempt = async () => {
+    const jwt = await ensureJwt(entry)
+    const cookies = [`__session=${jwt}`]
+    if (entry.uat) cookies.push(`__client_uat=${entry.uat}`)
+    return fetch(SITE + pathname, {
+      method,
+      headers: {
+        "content-type": "application/json",
+        accept: "*/*",
+        cookie: cookies.join("; "),
+        "user-agent": UA,
+        origin: SITE,
+        referer: SITE + "/",
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(timeout),
+    })
+  }
+  let res = await attempt()
+  if (res.status === 401) {
+    await ensureJwt(entry, true)
+    res = await attempt()
+  }
+  return res
+}
+
+async function apiPost(entry, pathname, body, timeout = 60_000) {
+  const res = await apiFetch(entry, pathname, { method: "POST", body: body ?? {}, timeout })
+  return { status: res.status, body: await res.text() }
+}
+
+async function probe(entry) {
   try {
-    const first = fs.readFileSync(path.join(profile, "DevToolsActivePort"), "utf8").trim().split(/\r?\n/)[0]
-    const port = Number(first)
-    return Number.isInteger(port) && port > 0 ? port : 0
+    const r = await apiPost(entry, "/api/model", {}, 30_000)
+    return r.status === 200
   } catch {
-    return 0
+    return false
   }
 }
 
-// ---------------- CDP ----------------
-class CDP {
-  constructor(ws) { this.ws = ws; this.seq = 0; this.pending = new Map() }
-  static async open(url) {
-    const ws = new WebSocket(url)
-    await new Promise((res, rej) => {
-      ws.onopen = res
-      ws.onerror = () => rej(new Error("CDP 连接失败"))
-      setTimeout(() => rej(new Error("CDP 连接超时")), 8000)
-    })
-    const c = new CDP(ws)
-    ws.onmessage = (ev) => {
-      let m
-      try { m = JSON.parse(ev.data) } catch { return }
-      if (m.id && c.pending.has(m.id)) {
-        const { res, rej } = c.pending.get(m.id)
-        c.pending.delete(m.id)
-        m.error ? rej(new Error(JSON.stringify(m.error))) : res(m.result)
-      }
-    }
-    return c
-  }
-  send(method, params = {}) {
-    const id = ++this.seq
-    return new Promise((res, rej) => {
-      this.pending.set(id, { res, rej })
-      this.ws.send(JSON.stringify({ id, method, params }))
-    })
-  }
-  close() { try { this.ws.close() } catch {} }
-}
-
-async function pageOf(port) {
-  const r = await fetch(`http://127.0.0.1:${port}/json/list`)
-  const list = await r.json()
-  let page = list.find((t) => t.type === "page" && String(t.url || "").startsWith(SITE))
-  if (!page) {
-    const nr = await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(SITE + "/")}`, { method: "PUT" })
-    if (!nr.ok) throw new Error("无法打开 AI+ Pro 页面")
-    page = await nr.json()
-    await sleep(2500)
-  }
-  return page
-}
-
-// AI+ Pro 的内部接口用的是相对路径（/api/model、/api/v2/chat-messages…），
-// 所以页面必须停在 app.aiplus.pro 上。Chrome 刚启动时页面还停在 about:blank，
-// 这时直接 fetch 会报 “Failed to parse URL from /api/model”。
-async function ensureOnSite(cdp) {
-  for (let i = 0; i < 40; i++) {
-    let st = null
-    try {
-      const r = await cdp.send("Runtime.evaluate", {
-        expression:
-          "(function(){try{return JSON.stringify({href:location.href,ready:document.readyState})}catch(e){return ''}})()",
-        returnByValue: true,
-      })
-      st = JSON.parse(r.result?.value || "null")
-    } catch {}
-    const href = String(st?.href || "")
-    // interactive 就够了：页面脚本已经能跑
-    if (href.startsWith(SITE) && st?.ready !== "loading") return true
-    if (i === 0 && !href.startsWith(SITE)) {
-      await cdp.send("Page.navigate", { url: SITE + "/" }).catch(() => {})
-    }
-    await sleep(500)
-  }
-  return false
-}
-
-async function evaluateOn(port, expression, timeout = 180_000) {
-  const page = await pageOf(port)
-  const cdp = await CDP.open(page.webSocketDebuggerUrl)
-  try {
-    await cdp.send("Runtime.enable")
-    await cdp.send("Page.enable").catch(() => {})
-    // 无头浏览器默认会把 HeadlessChrome 写进 UA，改回普通 UA，免得被站点当机器人
-    const ua = await normalUa(port)
-    if (ua) {
-      await cdp.send("Emulation.setUserAgentOverride", { userAgent: ua }).catch(() => {})
-      await cdp.send("Network.setUserAgentOverride", { userAgent: ua }).catch(() => {})
-    }
-    if (!(await ensureOnSite(cdp))) throw new Error("页面没有停在 AI+ Pro 上")
-    const r = await cdp.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, timeout })
-    if (r.exceptionDetails) {
-      throw new Error("页面内异常: " + (r.exceptionDetails.exception?.description || r.exceptionDetails.text || "unknown"))
-    }
-    return r.result?.value
-  } finally { cdp.close() }
-}
-
-// 读当前页面的登录情况（给迁移和登录轮询共用）
-const PROBE_LOGIN = `(async () => {
-  let status = 0;
-  try {
-    const r = await fetch("/api/model", {
-      method: "POST", credentials: "include",
-      headers: { "content-type": "application/json" }, body: "{}"
-    });
-    status = r.status;
-  } catch {}
-  let email = "";
-  try {
-    const c = window.Clerk;
-    if (c) { if (!c.loaded) await c.load(); email = c.user?.primaryEmailAddress?.emailAddress || ""; }
-  } catch {}
-  return { status, email };
-})()`
-
-// ---------------- 账号会话 ----------------
-class Session {
-  constructor(entry) {
-    this.entry = entry
-    this.queue = Promise.resolve()
-    this.launching = null
-    this.lastUsed = 0
-  }
-  get id() { return this.entry.id }
-  get profile() { return this.entry.profile }
-  get cdpPort() { return this.entry.cdpPort }
-
-  async ensure() {
-    this.lastUsed = Date.now()
-    if (await cdpAlive(this.cdpPort)) return
-    // 并发调用只启动一个浏览器：同一个 profile 起两个会互相抢锁，两个都起不来
-    this.launching ??= launch(this.profile, this.cdpPort, { visible: false })
-      .finally(() => { this.launching = null })
-    await this.launching
-  }
-  async evaluate(expression, timeout) {
-    await this.ensure()
-    this.lastUsed = Date.now()
-    return evaluateOn(this.cdpPort, expression, timeout)
-  }
-  async post(pathname, body, timeout = 180_000) {
-    const expr = `(async () => {
-      const r = await fetch(${JSON.stringify(pathname)}, {
-        method: "POST", credentials: "include",
-        headers: { "content-type": "application/json" },
-        body: ${JSON.stringify(JSON.stringify(body ?? {}))}
-      });
-      const t = await r.text();
-      return { status: r.status, body: t };
-    })()`
-    return this.evaluate(expr, timeout)
-  }
-  async probe() {
-    return this.evaluate(PROBE_LOGIN, 60_000).catch(() => null)
-  }
-  // 只有对话需要排队（AI+ Pro 一次只跑一轮）。
-  // 状态、模型列表、额度不排队，否则一个卡住的对话会把它们一起堵死。
-  chat(fn) {
-    const next = this.queue.then(fn, fn)
-    this.queue = next.then(() => {}, () => {})
-    return next
-  }
-  async close() { await closeChrome(this.cdpPort) }
-}
-
-const sessions = new Map()
-function sessionOf(entry) {
-  if (!entry) return null
-  let s = sessions.get(entry.id)
-  if (!s) { s = new Session(entry); sessions.set(entry.id, s) }
-  return s
-}
-
-// ---------------- AI+ Pro 协议 ----------------
-async function listModels(s) {
-  const res = await s.post("/api/model", {}, 60_000)
+async function listModels(entry) {
+  const res = await apiPost(entry, "/api/model", {}, 60_000)
+  if (res.status === 401) throw authError("/api/model HTTP 401")
   if (res.status !== 200) throw new Error(`/api/model HTTP ${res.status}`)
   const data = safeJson(res.body)
   return Array.isArray(data?.models) ? data.models : []
 }
 
-async function quota(s) {
+async function quota(entry) {
   const [ft, cr] = await Promise.all([
-    s.post("/api/memberships/free-tier-status", { org_uuid: "" }, 30_000).catch(() => null),
-    s.post("/api/memberships/credits", {}, 30_000).catch(() => null),
+    apiPost(entry, "/api/memberships/free-tier-status", { org_uuid: "" }, 30_000).catch(() => null),
+    apiPost(entry, "/api/memberships/credits", {}, 30_000).catch(() => null),
   ])
   return { freeTier: ft ? safeJson(ft.body) : null, credits: cr ? safeJson(cr.body) : null }
 }
 
-async function createChatSession(s, incognito = 1) {
-  const res = await s.post("/api/chat-session/create", { app_slug: "ai-assistant", incognito }, 60_000)
+async function createChatSession(entry, incognito = 1) {
+  const res = await apiPost(entry, "/api/chat-session/create", { app_slug: "ai-assistant", incognito }, 60_000)
   const data = safeJson(res.body)
   if (res.status !== 200 || !data || data.code !== 0) {
     throw new Error("创建会话失败: " + (data?.msg || `HTTP ${res.status}`))
@@ -562,9 +416,9 @@ function pickFallback(model) {
   return sameVendor[0] || ok[0]
 }
 
-async function chatOnce(s, query, model) {
-  const sessionId = await createChatSession(s, 1)
-  const res = await s.post("/api/v2/chat-messages", {
+async function chatOnce(entry, query, model) {
+  const sessionId = await createChatSession(entry, 1)
+  const res = await apiPost(entry, "/api/v2/chat-messages", {
     query,
     model: model || "auto",
     session_id: sessionId,
@@ -572,6 +426,7 @@ async function chatOnce(s, query, model) {
     file_url_metadata: [],
     time_zone: "Asia/Shanghai",
   }, CHAT_TIMEOUT)
+  if (res.status === 401) throw authError("chat-messages HTTP 401")
   if (res.status !== 200) throw new Error(`chat-messages HTTP ${res.status}: ${String(res.body).slice(0, 300)}`)
   const parsed = parseSSE(res.body)
   if (parsed.error) throw new Error(parsed.error)
@@ -579,9 +434,9 @@ async function chatOnce(s, query, model) {
   return { ...parsed, model }
 }
 
-async function chat(s, query, model) {
+async function chat(entry, query, model) {
   try {
-    return await chatOnce(s, query, model)
+    return await chatOnce(entry, query, model)
   } catch (e) {
     const msg = String(e?.message || e)
     if (!/not allowed in this tier/i.test(msg)) throw e
@@ -589,30 +444,178 @@ async function chat(s, query, model) {
     const fallback = pickFallback(model)
     if (!fallback || fallback === model) throw e
     log(`模型 ${model} 不在当前层级，自动改用 ${fallback}`)
-    const out = await chatOnce(s, query, fallback)
+    const out = await chatOnce(entry, query, fallback)
     return { ...out, fellBack: true }
   }
 }
 
-// ---------------- 登录 ----------------
+// 同一账号的对话串行（AI+ Pro 一次只跑一轮）
+const chatQueues = new Map()
+function withChatLock(accountId, fn) {
+  const prev = chatQueues.get(accountId) || Promise.resolve()
+  const next = prev.then(fn, fn)
+  chatQueues.set(accountId, next.then(() => {}, () => {}))
+  return next
+}
+
+// ---------------- 登录：cookie / token ----------------
+// 用户可以从浏览器复制整段 Cookie 头，也可以只复制 __client 的值。
+function parseCookieInput(input) {
+  const raw = String(input || "").trim()
+  if (!raw) return { client: "", uat: "" }
+  const pick = (name) => {
+    const m = new RegExp(`(?:^|[;\\s"'])${name}=([^;\\s"']+)`).exec(raw)
+    return m ? m[1] : ""
+  }
+  let client = pick("__client")
+  if (!client && !raw.includes("=") && raw.split(".").length === 3) client = raw
+  return { client, uat: pick("__client_uat") }
+}
+
+async function loginWithCookie(input) {
+  const { client, uat } = parseCookieInput(input)
+  if (!client) throw new Error("没有找到 __client cookie（浏览器 F12 → Application → Cookies → clerk.app.aiplus.pro）")
+
+  // 先用一份草稿账号走一遍 Clerk，确认 cookie 真的能换出会话
+  const draft = { id: `draft-${randomBytes(4).toString("hex")}`, email: "", client, uat, draft: true }
+  const data = await clerkCall(draft, "GET", "/v1/client")
+  const sessions = Array.isArray(data?.sessions) ? data.sessions : []
+  const active = sessions.find((s) => s.status === "active") || sessions[0]
+  if (!active?.id) throw new Error("这个 cookie 里没有可用的登录会话（可能已经在浏览器里退出登录了）")
+
+  const jwt = await ensureJwt(draft, true)
+  const me = await clerkMe(jwt)
+  const email = emailOf(me) || String(active.user?.primary_email_address?.email_address || "")
+  if (!email) throw new Error("读不到账号邮箱，cookie 可能不完整")
+
+  const draftEntry = { ...draft, id: email, email, client: draft.client, uat: draft.uat }
+  if (await probe(draftEntry) !== true) throw new Error("这个账号的登录态用不了（/api/model 没返回 200）")
+
+  const accounts = readAccounts()
+  const now = new Date().toISOString()
+  accounts[email] = {
+    id: email,
+    email,
+    client: draft.client,
+    uat: draft.uat || "",
+    createdAt: accounts[email]?.createdAt || now,
+    updatedAt: now,
+  }
+  saveAccounts(accounts)
+  jwtCache.set(email, { jwt, exp: Number(jwtPayload(jwt)?.exp) || Math.floor(Date.now() / 1000) + 50 })
+  log(`账号已保存: ${email}`)
+  return { accountId: email, email }
+}
+
+// ---------------- 可选：浏览器登录（只用来抓 cookie） ----------------
+const CHROME_PATHS = [
+  process.env.AIPLUS_CHROME,
+  "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+  "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+  path.join(process.env.LOCALAPPDATA || "", "Google\\Chrome\\Application\\chrome.exe"),
+  "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+  "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+].filter(Boolean)
+
+function chromePath() {
+  for (const p of CHROME_PATHS) { try { if (fs.existsSync(p)) return p } catch {} }
+  return ""
+}
+
+async function cdpAlive(port) {
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1200) })
+    return r.ok
+  } catch { return false }
+}
+
+async function freePort(start = BASE_CDP_PORT) {
+  const used = new Set(Object.values(readAccounts()).map((a) => Number(a.cdpPort)).filter(Boolean))
+  for (let p = start; p < start + 60; p++) {
+    if (used.has(p)) continue
+    if (await cdpAlive(p)) continue
+    const free = await new Promise((resolve) => {
+      const s = net.createServer()
+      s.once("error", () => resolve(false))
+      s.once("listening", () => s.close(() => resolve(true)))
+      s.listen(p, "127.0.0.1")
+    })
+    if (free) return p
+  }
+  return start
+}
+
+async function launch(profile, port, { url = `${SITE}/` } = {}) {
+  const exe = chromePath()
+  if (!exe) throw new Error("找不到 Chrome 或 Edge，请设置 AIPLUS_CHROME")
+  fs.mkdirSync(profile, { recursive: true })
+  for (const name of ["SingletonLock", "SingletonCookie", "SingletonSocket"]) {
+    try { fs.rmSync(path.join(profile, name), { force: true }) } catch {}
+  }
+  const args = [
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${profile}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-features=Translate,MediaRouter",
+    "--window-size=1280,900",
+    url,
+  ]
+  log(`启动登录浏览器 · 端口 ${port}`)
+  const child = spawn(exe, args, { detached: true, stdio: "ignore", windowsHide: true })
+  child.on("error", () => {})
+  child.unref()
+  for (let i = 0; i < 60; i++) {
+    await sleep(500)
+    if (await cdpAlive(port)) return child
+  }
+  throw new Error("浏览器启动超时")
+}
+
+async function closeChrome(port) {
+  try {
+    const v = await (await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(2000) })).json()
+    const ws = new WebSocket(v.webSocketDebuggerUrl)
+    await new Promise((r, j) => { ws.onopen = r; ws.onerror = j })
+    ws.send(JSON.stringify({ id: 1, method: "Browser.close" }))
+    await sleep(800)
+    try { ws.close() } catch {}
+  } catch {}
+}
+
+// 通过 CDP 读浏览器里所有 cookie（含 httpOnly）
+async function allCookies(port) {
+  try {
+    const list = await (await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(3000) })).json()
+    const page = (list || []).find((t) => t.type === "page")
+    if (!page?.webSocketDebuggerUrl) return []
+    const ws = new WebSocket(page.webSocketDebuggerUrl)
+    await new Promise((r, j) => { ws.onopen = r; ws.onerror = j })
+    let id = 0
+    const waiting = new Map()
+    ws.onmessage = (m) => {
+      const d = JSON.parse(m.data)
+      if (d.id && waiting.has(d.id)) { waiting.get(d.id)(d); waiting.delete(d.id) }
+    }
+    const send = (method, params = {}) =>
+      new Promise((resolve) => { const i = ++id; waiting.set(i, resolve); ws.send(JSON.stringify({ id: i, method, params })) })
+    const r = await send("Network.getAllCookies")
+    try { ws.close() } catch {}
+    return r.result?.cookies || []
+  } catch { return [] }
+}
+
 const logins = new Map()
 
 async function startLogin() {
   const id = randomBytes(6).toString("hex")
   const profile = path.join(PROFILES_DIR, `login-${id}`)
   const cdpPort = await freePort()
-  const run = {
-    id,
-    status: "pending",
-    step: "等你在窗口里登录 AI+ Pro",
-    profile,
-    cdpPort,
-    startedAt: Date.now(),
-  }
+  const run = { id, status: "pending", step: "等你在窗口里登录 AI+ Pro", profile, cdpPort, startedAt: Date.now() }
   logins.set(id, run)
   log(`开始登录 ${id} · 新 profile ${path.basename(profile)} · 端口 ${cdpPort}`)
   try {
-    run.chrome = await launch(profile, cdpPort, { visible: true })
+    await launch(profile, cdpPort)
   } catch (e) {
     run.status = "failed"
     run.error = String(e.message || e)
@@ -624,40 +627,21 @@ async function startLogin() {
 
 async function pollLogin(run) {
   if (run.busy || run.status !== "pending") return
-  if (Date.now() - run.startedAt > LOGIN_LIMIT_MS) {
-    failLogin(run, "登录超时")
-    return
-  }
+  if (Date.now() - run.startedAt > LOGIN_LIMIT_MS) { failLogin(run, "登录超时"); return }
   run.busy = true
   try {
-    // 用户把窗口关掉了就别再等
-    if (!(await cdpAlive(run.cdpPort))) {
-      failLogin(run, "登录窗口被关掉了")
-      return
-    }
-    const page = await pageOf(run.cdpPort).catch(() => null)
-    if (!page) return
-    if (String(page.url || "").includes("/login")) return
-    const probe = await evaluateOn(run.cdpPort, PROBE_LOGIN, 60_000).catch(() => null)
-    if (!probe || probe.status !== 200 || !probe.email) return
+    if (!(await cdpAlive(run.cdpPort))) { failLogin(run, "登录窗口被关掉了"); return }
+    const cookies = await allCookies(run.cdpPort)
+    const client = cookies.find((c) => c.name === "__client" && String(c.domain).includes("clerk"))
+    const uat = cookies.find((c) => c.name === "__client_uat" && String(c.domain).includes("aiplus"))
+    if (!client?.value || !uat?.value || uat.value === "0") return
 
     run.step = "已登录，正在保存账号"
-    const accounts = readAccounts()
-    const email = String(probe.email)
-    accounts[email] = {
-      id: email,
-      email,
-      profile: run.profile,
-      cdpPort: run.cdpPort,
-      createdAt: new Date().toISOString(),
-    }
-    saveAccounts(accounts)
-    sessions.delete(email)
+    const out = await loginWithCookie(`__client=${client.value}; __client_uat=${uat.value}`)
     clearInterval(run.timer)
     run.status = "done"
-    run.accountId = email
-    run.email = email
-    log(`新账号已添加: ${email}`)
+    run.accountId = out.accountId
+    run.email = out.email
   } catch (e) {
     run.lastError = String(e.message || e)
   } finally {
@@ -665,7 +649,6 @@ async function pollLogin(run) {
   }
 }
 
-// 登录失败：关浏览器、删临时 profile，不留垃圾
 function failLogin(run, reason) {
   if (run.status !== "pending") return
   run.status = "failed"
@@ -677,76 +660,13 @@ function failLogin(run, reason) {
     .catch(() => {})
 }
 
-// 引擎重启后，上次没用完的临时登录 profile 就没人管了，开跑时清掉。
-// 注意：已经登记成账号的 profile 不能删（它的目录名可能还叫 login-xxx）。
 function cleanStaleLogins() {
-  const keep = new Set(Object.values(readAccounts()).map((a) => path.resolve(String(a.profile || ""))))
   try {
     for (const name of fs.readdirSync(PROFILES_DIR)) {
       if (!name.startsWith("login-")) continue
-      const full = path.join(PROFILES_DIR, name)
-      if (keep.has(path.resolve(full))) continue
-      try {
-        fs.rmSync(full, { recursive: true, force: true, maxRetries: 2 })
-        log("清理未完成的登录 profile:", name)
-      } catch {}
+      try { fs.rmSync(path.join(PROFILES_DIR, name), { recursive: true, force: true, maxRetries: 2 }) } catch {}
     }
   } catch {}
-}
-
-// 浏览器闲置太久就关掉省内存；下次请求会自动重新拉起来。
-const IDLE_CLOSE_MS = 30 * 60_000
-function sweepIdle() {
-  const now = Date.now()
-  for (const s of sessions.values()) {
-    if (!s.lastUsed || now - s.lastUsed < IDLE_CLOSE_MS) continue
-    s.lastUsed = 0
-    s.close().catch(() => {})
-    log("浏览器闲置，已关闭:", s.id)
-  }
-}
-
-// 把旧的单 profile 迁成一个账号
-async function migrateLegacy() {
-  const accounts = readAccounts()
-  if (Object.keys(accounts).length > 0) return
-  if (!fs.existsSync(LEGACY_PROFILE)) return
-  log("迁移旧的单账号 profile…")
-  try {
-    // 先看这个 profile 是不是已经有浏览器在跑（旧版引擎的默认端口是 19301）
-    let cdpPort = devToolsPort(LEGACY_PROFILE) || BASE_CDP_PORT
-    if (await cdpAlive(cdpPort)) {
-      log("接管已在运行的旧 profile · 端口", cdpPort)
-    } else {
-      cdpPort = await freePort()
-      await launch(LEGACY_PROFILE, cdpPort, { visible: false })
-    }
-
-    // 刚启动的窗口要等页面加载完，多试几次。
-    let probe = null
-    for (let i = 0; i < 15; i++) {
-      probe = await evaluateOn(cdpPort, PROBE_LOGIN, 60_000).catch(() => null)
-      if (probe && probe.status === 200 && probe.email) break
-      await sleep(2000)
-    }
-
-    if (probe && probe.status === 200 && probe.email) {
-      const email = String(probe.email)
-      accounts[email] = {
-        id: email,
-        email,
-        profile: LEGACY_PROFILE,
-        cdpPort,
-        createdAt: new Date().toISOString(),
-      }
-      saveAccounts(accounts)
-      log("迁移完成:", email)
-    } else {
-      log("迁移跳过：旧 profile 里没有有效登录")
-    }
-  } catch (e) {
-    log("迁移出错:", String(e.message || e))
-  }
 }
 
 // ---------------- HTTP ----------------
@@ -793,16 +713,18 @@ function openaiModel(m) {
 function accountFor(req) {
   const accounts = readAccounts()
   const want = String(req.headers["x-aiplus-account"] || "").trim()
-  if (want && accounts[want]) return accounts[want]
-  return Object.values(accounts)[0] || null
+  // 只有带 cookie 的账号才可用；旧版（v0.2 及以前）的 Chrome profile 账号没有 cookie，
+  // 别让它抢默认账号。
+  if (want) return accounts[want]?.client ? accounts[want] : null
+  return Object.values(accounts).find((a) => a.client) || null
 }
 
 function accountList() {
   return Object.values(readAccounts()).map((a) => ({
     id: a.id,
     email: a.email || a.id,
-    cdpPort: a.cdpPort,
     createdAt: a.createdAt,
+    hasCookie: Boolean(a.client),
   }))
 }
 
@@ -819,22 +741,28 @@ const server = http.createServer(async (req, res) => {
       })
     }
 
-    if (p === "/v1/accounts") {
-      return json(res, 200, { accounts: accountList() })
-    }
+    if (p === "/v1/accounts") return json(res, 200, { accounts: accountList() })
 
     const del = p.match(/^\/v1\/accounts\/(.+)$/)
     if (del && req.method === "DELETE") {
       const id = decodeURIComponent(del[1])
       const accounts = readAccounts()
       if (!accounts[id]) return json(res, 404, { error: { message: "没有这个账号" } })
-      const port = accounts[id].cdpPort
       delete accounts[id]
       saveAccounts(accounts)
-      sessions.delete(id)
-      await closeChrome(port).catch(() => {})
+      jwtCache.delete(id)
       log("账号已删除:", id)
       return json(res, 200, { ok: true })
+    }
+
+    if (p === "/v1/login/cookie" && req.method === "POST") {
+      const body = await readBody(req)
+      try {
+        const out = await loginWithCookie(body.cookie ?? body.token ?? body)
+        return json(res, 200, { ok: true, ...out })
+      } catch (e) {
+        return json(res, 400, { ok: false, error: { message: String(e?.message || e) } })
+      }
     }
 
     if (p === "/v1/login" && req.method === "POST") {
@@ -859,16 +787,14 @@ const server = http.createServer(async (req, res) => {
     if (p === "/v1/status") {
       const entry = accountFor(req)
       if (!entry) return json(res, 200, { signedIn: false, accounts: 0 })
-      const s = sessionOf(entry)
-      const probe = await s.probe()
-      const ok = Boolean(probe && probe.status === 200)
+      const ok = await probe(entry)
       return json(res, 200, {
         signedIn: ok,
         account: entry.id,
         email: entry.email || entry.id,
         accounts: accountList().length,
-        chrome: ok ? "running" : "unavailable",
-        ...(ok ? {} : { reason: "页面里的登录态不可用" }),
+        mode: "http",
+        ...(ok ? {} : { reason: "cookie 的登录态不可用，请重新登录" }),
       })
     }
 
@@ -881,18 +807,11 @@ const server = http.createServer(async (req, res) => {
     if (p === "/v1/models") {
       const entry = accountFor(req)
       if (!entry) return json(res, 401, { error: { message: "还没有登录任何 AI+ Pro 账号" } })
-      const s = sessionOf(entry)
-      const models = await listModels(s)
-      const blocked = readBlocked()
+      const models = await listModels(entry)
       const ok = readOk()
       const all = url.searchParams.get("all") === "1"
       let list = models.filter((m) => m.available !== false)
-      if (all) {
-        // 探测/诊断模式：给全部（含已拉黑的），拉黑的排最后
-      } else {
-        // 正常模式：只给实测过能用的，客户端选不到 tier 受限的模型
-        list = list.filter((m) => ok[m.model])
-      }
+      if (!all) list = list.filter((m) => ok[m.model])
       list.sort((a, b) => {
         const ao = ok[a.model] ? 0 : 1
         const bo = ok[b.model] ? 0 : 1
@@ -911,22 +830,20 @@ const server = http.createServer(async (req, res) => {
     if (p === "/v1/quota" || p === "/v1/usage") {
       const entry = accountFor(req)
       if (!entry) return json(res, 401, { error: { message: "还没有登录任何 AI+ Pro 账号" } })
-      const s = sessionOf(entry)
-      return json(res, 200, { account: entry.id, ...(await quota(s)) })
+      return json(res, 200, { account: entry.id, ...(await quota(entry)) })
     }
 
     if (p === "/v1/chat/completions" && req.method === "POST") {
       const payload = await readBody(req)
       const entry = accountFor(req)
       if (!entry) return json(res, 401, { error: { message: "还没有登录任何 AI+ Pro 账号" } })
-      const s = sessionOf(entry)
       const model = payload.model || "auto"
       const tools = Array.isArray(payload.tools) ? payload.tools : []
       const toolChoice = payload.tool_choice
       const query = messagesToQuery(payload.messages, tools, toolChoice)
       if (!query.trim()) return json(res, 400, { error: { message: "messages 为空" } })
 
-      const result = await s.chat(() => chat(s, query, model))
+      const result = await withChatLock(entry.id, () => chat(entry, query, model))
       const extracted = extractToolCalls(result.content)
       const calls = tools.length ? extracted.calls : []
       const text = calls.length ? extracted.content : result.content
@@ -990,16 +907,9 @@ const server = http.createServer(async (req, res) => {
 })
 
 server.listen(PORT, "127.0.0.1", () => {
-  log(`aiplus engine ${VERSION}（多账号）监听 http://127.0.0.1:${PORT}`)
-  log(`profiles: ${PROFILES_DIR} · 账号数: ${accountList().length}`)
+  log(`aiplus engine ${VERSION}（cookie 版，纯 HTTP）监听 http://127.0.0.1:${PORT}`)
+  log(`账号数: ${accountList().length}`)
   cleanStaleLogins()
-  setInterval(sweepIdle, 60_000).unref()
-  migrateLegacy()
-    .then(() => {
-      const first = Object.values(readAccounts())[0]
-      if (first) sessionOf(first).ensure().catch((e) => log("预启动失败:", String(e.message || e)))
-    })
-    .catch(() => {})
 })
 
 process.on("SIGTERM", () => { server.close(); process.exit(0) })
