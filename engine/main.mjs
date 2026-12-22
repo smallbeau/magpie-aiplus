@@ -530,9 +530,9 @@ function chromePath() {
   return ""
 }
 
-async function cdpAlive(port) {
+async function cdpAlive(port, timeout = 3000) {
   try {
-    const r = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1200) })
+    const r = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(timeout) })
     return r.ok
   } catch { return false }
 }
@@ -670,7 +670,14 @@ async function pollLogin(run) {
   if (Date.now() - run.startedAt > LOGIN_LIMIT_MS) { failLogin(run, "登录超时"); return }
   run.busy = true
   try {
-    if (!(await cdpAlive(run.cdpPort))) { failLogin(run, "登录窗口被关掉了"); return }
+    if (!(await cdpAlive(run.cdpPort))) {
+      // 一次探测失败不算数：Chrome 加载页面时 /json/version 偶尔会慢一两秒，
+      // 误判会把用户刚打开的登录窗口直接关掉。连续 3 次（约 7 秒）才算真关了。
+      run.deadCount = (run.deadCount || 0) + 1
+      if (run.deadCount >= 3) { failLogin(run, "登录窗口被关掉了"); return }
+      return
+    }
+    run.deadCount = 0
     const cookies = await allCookies(run.cdpPort)
     const client = cookies.find((c) => c.name === "__client" && String(c.domain).includes("clerk"))
     const uat = cookies.find((c) => c.name === "__client_uat" && String(c.domain).includes("aiplus"))
