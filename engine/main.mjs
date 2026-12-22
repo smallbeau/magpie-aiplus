@@ -179,9 +179,15 @@ async function ensureJwt(entry, force = false) {
   return jwt
 }
 
-async function clerkMe(jwt) {
+// /v1/me 要 Bearer jwt 和 __client cookie 一起带，少一个都是 401
+async function clerkMe(entry, jwt) {
   const res = await fetch(`${FAPI}/v1/me?_clerk_js_version=${CLERK_JS_VERSION}`, {
-    headers: { authorization: `Bearer ${jwt}`, "user-agent": UA, accept: "application/json" },
+    headers: {
+      authorization: `Bearer ${jwt}`,
+      cookie: `__client=${entry.client}`,
+      "user-agent": UA,
+      accept: "application/json",
+    },
     signal: AbortSignal.timeout(30_000),
   })
   if (!res.ok) throw new Error(`Clerk /v1/me HTTP ${res.status}`)
@@ -201,8 +207,10 @@ async function apiFetch(entry, pathname, opts = {}) {
   const { method = "POST", body, timeout = 60_000 } = opts
   const attempt = async () => {
     const jwt = await ensureJwt(entry)
-    const cookies = [`__session=${jwt}`]
-    if (entry.uat) cookies.push(`__client_uat=${entry.uat}`)
+    // 应用侧中间件要 __session 和 __client_uat 一起看：少了 uat 或 uat 是 0 都会当未登录，
+    // uat 比会话最后活跃时间还大也会被当「在别处退出了」。没有 uat 就送个 1（实测可用）。
+    const uat = entry.uat && entry.uat !== "0" ? entry.uat : "1"
+    const cookies = [`__session=${jwt}`, `__client_uat=${uat}`]
     return fetch(SITE + pathname, {
       method,
       headers: {
@@ -484,7 +492,7 @@ async function loginWithCookie(input) {
   if (!active?.id) throw new Error("这个 cookie 里没有可用的登录会话（可能已经在浏览器里退出登录了）")
 
   const jwt = await ensureJwt(draft, true)
-  const me = await clerkMe(jwt)
+  const me = await clerkMe(draft, jwt)
   const email = emailOf(me) || String(active.user?.primary_email_address?.email_address || "")
   if (!email) throw new Error("读不到账号邮箱，cookie 可能不完整")
 
@@ -672,6 +680,11 @@ async function pollLogin(run) {
     run.status = "done"
     run.accountId = out.accountId
     run.email = out.email
+    log(`新账号已添加: ${out.email}`)
+    // 登录完就关窗口、删临时 profile：之后只用 cookie 换 token，不再需要浏览器
+    closeChrome(run.cdpPort)
+      .then(() => fs.rm(run.profile, { recursive: true, force: true, maxRetries: 3 }, () => {}))
+      .catch(() => {})
   } catch (e) {
     run.lastError = String(e.message || e)
     // 把原因也写进 step，不然用户只能干等
@@ -747,7 +760,8 @@ function accountFor(req) {
   const want = String(req.headers["x-aiplus-account"] || "").trim()
   // 只有带 cookie 的账号才可用；旧版（v0.2 及以前）的 Chrome profile 账号没有 cookie，
   // 别让它抢默认账号。
-  if (want) return accounts[want]?.client ? accounts[want] : null
+  if (want && accounts[want]) return accounts[want].client ? accounts[want] : null
+  // 没指定、或指定了不存在的 handle（旧版凭据）：用第一个有 cookie 的账号
   return Object.values(accounts).find((a) => a.client) || null
 }
 
